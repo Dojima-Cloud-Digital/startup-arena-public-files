@@ -175,7 +175,12 @@ configurar_orcamento() {
 
   gcloud services enable billingbudgets.googleapis.com \
     --project="$PROJECT_ID" --quiet >/dev/null || return 1
-  budgets=$(gcloud billing budgets list "${account[@]}" "${filtro[@]}") || return 1
+  if ! budgets=$(gcloud billing budgets list "${account[@]}" "${filtro[@]}"); then
+    if [[ -z "$NEW_BILLING_ACCOUNT" ]]; then return 1; fi
+    echo "Projeto recém-criado. Vou tentar consultar o orçamento de novo em 30 segundos." >&2
+    sleep 30 || return 1
+    budgets=$(gcloud billing budgets list "${account[@]}" "${filtro[@]}") || return 1
+  fi
   if jq -e 'length == 0' <<< "$budgets" >/dev/null; then
     # R$ 55.501 = US$ 10.000 pela PTAX de venda de 30/11/2026 (5,5501).
     if ! budget=$(gcloud billing budgets create "${account[@]}" \
