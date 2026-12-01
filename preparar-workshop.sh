@@ -3,7 +3,7 @@ set -euo pipefail
 unset GOOGLE_CLOUD_QUOTA_PROJECT
 
 # Mostrar um único relatório, inclusive quando a execução parar cedo
-PROJECT_STATUS="FALHA"
+PROJECT_STATUS="NÃO EXECUTADO"
 BUDGET_STATUS="NÃO EXECUTADO"
 IAM_STATUS="NÃO EXECUTADO"
 BILLING_STATUS="NÃO EXECUTADO"
@@ -29,15 +29,103 @@ relatorio() {
 }
 trap relatorio EXIT
 
-if ! read -r -p "ID do projeto criado pelo cliente: " PROJECT_ID ||
-  [[ ! "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
-  echo "Informe um ID de projeto válido." >&2
-  exit 2
+confirmar() {
+  local resposta
+  read -r -p "$1 [s/N] " resposta && [[ "${resposta,,}" =~ ^(s|sim)$ ]]
+}
+
+ler_id_projeto() {
+  if ! read -r -p "$1: " PROJECT_ID ||
+    [[ ! "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+    echo "Informe um ID de projeto válido." >&2
+    exit 2
+  fi
+}
+
+confirmar_bid() {
+  echo "Conta de faturamento (BID): ${1#billingAccounts/}"
+  if ! confirmar "Esta conta de faturamento (BID) tem os créditos do Google for Startups?"; then
+    echo "Confirme a conta com os créditos antes de continuar." >&2
+    exit 1
+  fi
+}
+
+printf '1) Criar um projeto novo\n2) Usar um projeto existente\n'
+read -r -p "Escolha [1/2]: " PROJECT_MODE || exit 2
+case "$PROJECT_MODE" in
+  1) ;;
+  2)
+    PROJECT_STATUS="FALHA"
+    ler_id_projeto "ID do projeto existente"
+    echo "Projeto selecionado: $PROJECT_ID"
+    if ! confirmar "Este projeto está 100% dedicado ao workshop, sem workloads nem informações sensíveis?"; then
+      PROJECT_STATUS="NÃO EXECUTADO"
+      if ! confirmar "Quer criar um projeto novo para o workshop?"; then
+        echo "Preparo cancelado."
+        exit 0
+      fi
+      PROJECT_MODE=1
+    fi
+    ;;
+  *) echo "Escolha 1 ou 2." >&2; exit 2 ;;
+esac
+
+NEW_BILLING_ACCOUNT=""
+if [[ "$PROJECT_MODE" == 1 ]]; then
+  PROJECT_STATUS="FALHA"
+  ler_id_projeto "ID do novo projeto"
+  CREATE_ARGS=(--quiet)
+  echo "Local do projeto: folders/ID, organizations/ID ou Enter se não houver."
+  read -r -p "Pasta ou organização: " PARENT || exit 2
+  case "$PARENT" in
+    "")
+      ;;
+    folders/* | organizations/*)
+      if [[ ! "${PARENT#*/}" =~ ^[0-9]+$ ]]; then
+        echo "Informe o ID numérico da pasta ou organização." >&2
+        exit 2
+      fi
+      case "$PARENT" in
+        folders/*) CREATE_ARGS+=(--folder="${PARENT#*/}") ;;
+        organizations/*) CREATE_ARGS+=(--organization="${PARENT#*/}") ;;
+      esac
+      ;;
+    *) echo "Use folders/ID ou organizations/ID." >&2; exit 2 ;;
+  esac
+
+  PROJECT_STATUS="NÃO EXECUTADO"
+  BILLING_STATUS="FALHA"
+  echo "Contas de faturamento ativas disponíveis:"
+  ACCOUNTS=$(gcloud billing accounts list --filter='open=true' \
+    --format='table(name.basename():label=BID,displayName:label=CONTA)' --quiet) || {
+    echo "Não foi possível listar as contas de faturamento." >&2
+    exit 1
+  }
+  if [[ -z "$ACCOUNTS" ]]; then
+    echo "Nenhuma conta de faturamento ativa está disponível." >&2
+    exit 1
+  fi
+  printf '%s\n' "$ACCOUNTS"
+  if ! read -r -p "Qual conta de faturamento deseja usar? Informe o BID: " BID ||
+    [[ ! "${BID^^}" =~ ^[A-Z0-9]{6}(-[A-Z0-9]{6}){2}$ ]]; then
+    echo "Informe um BID válido." >&2
+    exit 2
+  fi
+  NEW_BILLING_ACCOUNT="billingAccounts/${BID^^}"
+  ACCOUNT_OPEN=$(gcloud billing accounts describe "$NEW_BILLING_ACCOUNT" \
+    --format='value(open)' --quiet) || exit 1
+  if [[ "${ACCOUNT_OPEN,,}" != true ]]; then
+    echo "A conta de faturamento selecionada precisa estar ativa." >&2
+    exit 1
+  fi
+  confirmar_bid "$NEW_BILLING_ACCOUNT"
+  BILLING_STATUS="NÃO EXECUTADO"
+  PROJECT_STATUS="FALHA"
+  gcloud projects create "$PROJECT_ID" "${CREATE_ARGS[@]}" || exit 1
 fi
 
-# Conferir o projeto e o faturamento vinculados pelo cliente
 PROJECT=$(gcloud projects describe "$PROJECT_ID" \
-  --format='value(lifecycleState,projectNumber)') || {
+  --format='value(lifecycleState,projectNumber)' --quiet) || {
   echo "Confira o ID e o acesso ao projeto." >&2
   exit 1
 }
@@ -49,24 +137,29 @@ fi
 PROJECT_STATUS="OK"
 
 BILLING_STATUS="FALHA"
+if [[ -n "$NEW_BILLING_ACCOUNT" ]]; then
+  gcloud billing projects link "$PROJECT_ID" \
+    --billing-account="${NEW_BILLING_ACCOUNT#billingAccounts/}" --quiet || {
+    echo "O projeto foi criado. Confira a permissão para vincular o BID." >&2
+    exit 1
+  }
+fi
 BILLING=$(gcloud billing projects describe "$PROJECT_ID" \
-  --format='value(billingEnabled,billingAccountName)') || {
-  echo "Faturamento: FALHA. Confira seu acesso ao faturamento." >&2
+  --format='value(billingEnabled,billingAccountName)' --quiet) || {
+  echo "Confira seu acesso ao faturamento." >&2
   exit 1
 }
 read -r BILLING_ENABLED BILLING_ACCOUNT <<< "$BILLING"
 if [[ "${BILLING_ENABLED,,}" != true || -z "$BILLING_ACCOUNT" ]]; then
-  echo "Faturamento: FALHA. Vincule uma conta ativa ao projeto." >&2
+  echo "Vincule uma conta de faturamento ativa ao projeto." >&2
   exit 1
 fi
-echo "Conta de faturamento (BID): ${BILLING_ACCOUNT#billingAccounts/}"
-if ! read -r -p \
-  "Esta conta de faturamento (BID) tem os créditos do Google for Startups? [s/N] " CONFIRM_BID ||
-  [[ ! "${CONFIRM_BID,,}" =~ ^(s|sim)$ ]]; then
-  echo "Faturamento: FALHA. Confirme a conta com os créditos antes de continuar." >&2
+if [[ -z "$NEW_BILLING_ACCOUNT" ]]; then
+  confirmar_bid "$BILLING_ACCOUNT"
+elif [[ "$BILLING_ACCOUNT" != "$NEW_BILLING_ACCOUNT" ]]; then
+  echo "A conta vinculada é diferente da conta selecionada." >&2
   exit 1
 fi
-
 BILLING_STATUS="OK"
 
 # Criar e verificar o orçamento sem bloquear a etapa de permissões
