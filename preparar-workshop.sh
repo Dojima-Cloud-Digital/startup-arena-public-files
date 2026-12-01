@@ -214,21 +214,28 @@ else
   STATUS=1
 fi
 
-# Conceder e conferir o acesso do Taka no projeto do workshop
+# Conceder e conferir o acesso da Dojima no projeto do workshop
 IAM_STATUS="FALHA"
-MEMBER="user:taka@dojima.cloud"
+TAKA_MEMBER="user:taka@dojima.cloud"
+JOAO_MEMBER="user:joao@dojima.cloud"
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-  --member="$MEMBER" --role=roles/admin --condition=None \
+  --member="$TAKA_MEMBER" --role=roles/admin --condition=None \
   --quiet >/dev/null || {
-  echo "Não foi possível conceder Admin." >&2
+  echo "Não foi possível conceder Admin a ${TAKA_MEMBER#user:}." >&2
+  exit 1
+}
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="$JOAO_MEMBER" --role=roles/admin --condition=None \
+  --quiet >/dev/null || {
+  echo "Não foi possível conceder Admin a ${JOAO_MEMBER#user:}." >&2
   exit 1
 }
 if ! gcloud projects get-iam-policy "$PROJECT_ID" --format=json |
-  jq -e --arg member "$MEMBER" '
-    any(.bindings[]; .role == "roles/admin" and .condition == null
-      and (.members | index($member)) != null)
+  jq -e --arg taka "$TAKA_MEMBER" --arg joao "$JOAO_MEMBER" '
+    [.bindings[] | select(.role == "roles/admin" and .condition == null) | .members[]]
+    | index($taka) != null and index($joao) != null
   ' >/dev/null; then
-  echo "O vínculo direto de Admin não foi confirmado." >&2
+  echo "O vínculo direto de Admin para Taka e João não foi confirmado." >&2
   exit 1
 fi
 IAM_STATUS="OK"
